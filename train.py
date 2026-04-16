@@ -8,6 +8,7 @@ import os
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 
+import argparse
 import gc
 import math
 import time
@@ -24,6 +25,17 @@ repo = "varunneal/flash-attention-3" if cap == (9, 0) else "kernels-community/fl
 fa3 = get_kernel(repo).flash_attn_interface
 
 from prepare import MAX_SEQ_LEN, TIME_BUDGET, Tokenizer, make_dataloader, evaluate_bpb
+
+# ---------------------------------------------------------------------------
+# CLI flags (kept minimal — most config is via module constants below)
+# ---------------------------------------------------------------------------
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--profile", action="store_true",
+                    help="Profile training for a few steps and print a Markdown summary of top CUDA kernels")
+parser.add_argument("--profile-steps", type=int, default=5,
+                    help="Number of training steps to profile (default: 5)")
+args = parser.parse_args()
 
 # ---------------------------------------------------------------------------
 # GPT Model
@@ -532,6 +544,38 @@ def get_weight_decay(progress):
     return WEIGHT_DECAY * (1 - progress)
 
 # ---------------------------------------------------------------------------
+# Profiler summary (--profile)
+# ---------------------------------------------------------------------------
+
+def print_profiler_summary(prof):
+    """Print top-10 CUDA kernels and memory summary as Markdown tables."""
+    # Extract kernel-level stats from the profiler
+    key_averages = prof.key_averages()
+    # Sort by total CUDA time descending
+    kernels = sorted(key_averages, key=lambda e: e.cuda_time_total, reverse=True)
+    total_cuda_us = sum(e.cuda_time_total for e in kernels)
+    top = kernels[:10]
+
+    print("\n## Profiler Summary\n")
+    print("### Top 10 CUDA Kernels by Total Time\n")
+    print("| Kernel | Total CUDA Time | % of Total | Calls |")
+    print("|--------|----------------:|-----------:|------:|")
+    for e in top:
+        t_ms = e.cuda_time_total / 1000
+        pct = 100 * e.cuda_time_total / total_cuda_us if total_cuda_us > 0 else 0
+        name = e.key[:80]
+        print(f"| {name} | {t_ms:.2f} ms | {pct:.1f}% | {e.count} |")
+
+    print("\n### CUDA Memory Summary\n")
+    peak_alloc = torch.cuda.max_memory_allocated() / 1024**2
+    peak_reserved = torch.cuda.max_memory_reserved() / 1024**2
+    print("| Metric | Value |")
+    print("|--------|------:|")
+    print(f"| Peak Allocated | {peak_alloc:.1f} MB |")
+    print(f"| Peak Reserved | {peak_reserved:.1f} MB |")
+    print()
+
+# ---------------------------------------------------------------------------
 # Training loop
 # ---------------------------------------------------------------------------
 
@@ -539,6 +583,17 @@ t_start_training = time.time()
 smooth_train_loss = 0
 total_training_time = 0
 step = 0
+
+# Set up profiler context if --profile is enabled
+if args.profile:
+    from torch.profiler import profile, ProfilerActivity
+    prof_ctx = profile(
+        activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+        record_shapes=True,
+        with_stack=False,
+    )
+    prof_ctx.__enter__()
+    print(f"Profiling enabled for {args.profile_steps} training steps...")
 
 while True:
     torch.cuda.synchronize()
@@ -598,6 +653,13 @@ while True:
         gc.collect()
 
     step += 1
+
+    # Profiler: stop after configured steps, print summary, and exit
+    if args.profile and step >= args.profile_steps:
+        prof_ctx.__exit__(None, None, None)
+        print()
+        print_profiler_summary(prof_ctx)
+        exit(0)
 
     # Time's up — but only stop after warmup steps so we don't count compilation
     if step > 10 and total_training_time >= TIME_BUDGET:
